@@ -1,0 +1,71 @@
+name: Publicar CS2-IGL 1.12.0
+on:
+  push:
+    branches: ['updates/v1.12.0']
+permissions:
+  contents: write
+concurrency: release-windows-112
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      GH_REPO: lucasapchagas/CS2-IGL-Releases
+      ZIP: CS2-IGL-Coach-Windows.zip
+      DIGEST: sha256:7bf7fd03ec3de568d982caa95a7e0ec8fed519a2e2d429cb0edecd2b1896452d
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Conferir versão anterior e baixar pacote público
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api repos/$GH_REPO/releases/latest --jq .tag_name)" = v1.11.0
+          gh release download v1.11.0 --pattern "$ZIP" --output old.zip
+      - name: Reconstituir o ZIP e verificar a integridade
+        run: |
+          python3 - <<'PY'
+          import hashlib, io, json, lzma, struct, zipfile
+          from pathlib import Path
+          def digest(p):
+              with open(p,'rb') as f:
+                  return hashlib.file_digest(f,'sha256').hexdigest()
+          assert digest('old.zip')=='aec8fbd87d1881789a8003f1904f41f0095c807a4c83a96bb741a0dab81765c0'
+          assert digest('update.xz')=='8f2d493da190705f2f00a32fecf89c820251ce1639e987d6bb0edf09854efef2'
+          stream=io.BytesIO(lzma.decompress(Path('update.xz').read_bytes()))
+          target='CS2-IGL-Coach-Windows.zip'
+          with open('old.zip','rb') as src,open(target,'xb') as out:
+              while header:=stream.read(12):
+                  offset,size=struct.unpack('>qI',header)
+                  if offset!=-1:
+                      src.seek(offset)
+                  data=(stream if offset==-1 else src).read(size)
+                  assert len(data)==size
+                  out.write(data)
+          assert digest(target)=='7bf7fd03ec3de568d982caa95a7e0ec8fed519a2e2d429cb0edecd2b1896452d'
+          with zipfile.ZipFile(target) as z:
+              assert z.testzip() is None
+              app='CS2-IGL/Dados/resources/app/'
+              assert json.loads(z.read(app+'package.json'))['version']=='1.12.0'
+              assert len(z.read(app+'public/maps/nuke/tracks.js'))>2000000
+              Path('notes.md').write_bytes(z.read(app+'CHANGELOG.md'))
+          print('ZIP OK',Path(target).stat().st_size,digest(target))
+          PY
+      - name: Validar o anexo antes de publicar
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create v1.12.0 "$ZIP" --draft --target 46a1803ebdbd083a44cb2719b1ebe6271c8d1a83 --title 'CS2-IGL 1.12.0 — Nuke e granadas' --notes-file notes.md
+          for attempt in {1..10}; do
+            gh api "repos/$GH_REPO/releases?per_page=30" > releases.json
+            if jq -e --arg digest "$DIGEST" --arg zip "$ZIP" 'any(.[]; .tag_name=="v1.12.0" and .draft and (.prerelease|not) and (.assets|length)==1 and .assets[0].name==$zip and .assets[0].size==364215559 and .assets[0].digest==$digest and .assets[0].state=="uploaded")' releases.json; then
+              test "$(gh api repos/$GH_REPO/releases/latest --jq .tag_name)" = v1.11.0
+              gh release edit v1.12.0 --draft=false --latest
+              exit 0
+            fi
+            sleep 4
+          done
+          exit 1
